@@ -102,7 +102,10 @@ class Payments {
   Object get(@AuthenticationPrincipal Jwt j, @PathVariable UUID ticket) {
     var rows =
         db.queryForList(
-            "select * from payments where ticket=? and (owner=? or ?)", ticket, uid(j), staff(j));
+            "select ticket,owner,total,state from payments where ticket=? and (owner=? or ?)",
+            ticket,
+            uid(j),
+            staff(j));
     check(!rows.isEmpty(), 404, "Payment unavailable");
     return rows.getFirst();
   }

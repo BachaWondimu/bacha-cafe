@@ -44,8 +44,8 @@ def stock():
 initial = stock()
 assert 0 < initial < 20
 
-def place(expected, qty=1, decline=False):
-    cart = dict(reference=str(uuid.uuid4()), items=dict(butter=qty), decline=decline, total=1)
+def place(expected, qty=1, method="PICKUP"):
+    cart = dict(reference=str(uuid.uuid4()), items=dict(butter=qty), method=method, total=1)
     order = call('orders', user, cart)
     assert order['total'] == 350 * qty
     ticket = order['id']
@@ -58,17 +58,22 @@ def place(expected, qty=1, decline=False):
     return ticket
 
 place('SOLD_OUT', initial+1)
-place('DECLINED', decline=True)
-eventually(lambda: stock() == initial)
-ticket = place('PAID')
+call('orders', user, dict(reference=str(uuid.uuid4()), items=dict(butter=1)), error=400)
+ticket = place('UNPAID')
 call('orders/'+ticket+'/status', user, dict(status='CANCELLED'), 'PATCH')
-eventually(lambda: stock() == initial and call('payments/'+ticket,user)['state']=='REFUNDED')
-ticket = place('PAID')
+eventually(lambda: stock() == initial and call('payments/'+ticket,user)['state']=='CANCELLED')
+ticket = place('UNPAID')
 path = 'orders/'+ticket+'/status'
 call(path, user, dict(status='PREPARING'), 'PATCH', 403)
 call(path, staff, dict(status='READY'), 'PATCH', 409)
-for state in ['PREPARING','READY','COMPLETED']:
+for state in ['PREPARING','READY']:
     assert call(path, staff, dict(status=state), 'PATCH')['status']==state
+call(path, staff, dict(status='COMPLETED'), 'PATCH', 409)
+call(path, user, dict(status='PAYMENT_COLLECTED'), 'PATCH', 403)
+assert call(path, staff, dict(status='PAYMENT_COLLECTED'), 'PATCH')['payment_state']=='PAID'
+call(path, staff, dict(status='PAYMENT_COLLECTED'), 'PATCH', 409)
+eventually(lambda: call('payments/'+ticket,user)['state']=='PAID')
+assert call(path, staff, dict(status='COMPLETED'), 'PATCH')['status']=='COMPLETED'
 eventually(lambda: any(m['ticket']==ticket and m['status']=='COMPLETED' for m in call('notifications',user)))
 assert stock() == initial-1
 call('auth/logout', data=dict(refreshToken=session['refreshToken']))

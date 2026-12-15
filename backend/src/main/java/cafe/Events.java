@@ -26,9 +26,9 @@ record Event(
     String status,
     Map<String, Integer> items,
     int total,
-    boolean decline) {
+    String method) {
   Event next(String s) {
-    return new Event(UUID.randomUUID(), ticket, owner, s, items, total, decline);
+    return new Event(UUID.randomUUID(), ticket, owner, s, items, total, method);
   }
 }
 
@@ -103,23 +103,40 @@ class Events {
       case "inventory" -> reserve(e);
       case "payments" -> {
         if (e.status().equals("RESERVED")) {
-          String state = e.decline() ? "DECLINED" : "PAID";
+          String state =
+              "PICKUP".equals(e.method())
+                  ? "UNPAID"
+                  : "CARD".equals(e.method()) ? "PENDING_PAYMENT" : "DECLINED";
           if (db.update(
-                  "insert into payments values(?,?,?,?) on conflict do nothing",
+                  "insert into payments(ticket,owner,total,state,reservation) values(?,?,?,?,?) on"
+                      + " conflict do nothing",
                   e.ticket(),
                   e.owner(),
                   e.total(),
-                  state)
+                  state,
+                  body)
               > 0) emit(e.next(state));
         }
+        if (e.status().equals("PAYMENT_COLLECTED"))
+          db.update(
+              "update payments set state='PAID' where ticket=? and state='UNPAID'", e.ticket());
         if (e.status().equals("CANCELLED"))
           db.update(
-              "update payments set state='REFUNDED' where ticket=? and state='PAID'", e.ticket());
+              "update payments set state='CANCELLED' where ticket=? and state in ('UNPAID','PAID')",
+              e.ticket());
       }
       case "orders" -> {
-        if (Set.of("PAID", "DECLINED", "SOLD_OUT").contains(e.status()))
+        if (Set.of("UNPAID", "PENDING_PAYMENT", "DECLINED", "SOLD_OUT").contains(e.status()))
           db.update(
-              "update tickets set status=? where id=? and status='PENDING'",
+              "update tickets set status=?,payment_state=? where id=? and status='PENDING'",
+              e.status(),
+              e.status(),
+              e.ticket());
+        if (Set.of("PAID", "EXPIRED").contains(e.status()))
+          db.update(
+              "update tickets set status=?,payment_state=? where id=? and status='PENDING_PAYMENT'"
+                  + " and method='CARD'",
+              e.status(),
               e.status(),
               e.ticket());
       }
@@ -151,7 +168,7 @@ class Events {
           (id, n) -> db.update("update stock set available=available-? where id=?", n, id));
       emit(e.next("RESERVED"));
     }
-    if (Set.of("DECLINED", "CANCELLED").contains(e.status())
+    if (Set.of("DECLINED", "CANCELLED", "EXPIRED").contains(e.status())
         && db.update(
                 "update reservations set state='RELEASED' where ticket=? and state='HELD'",
                 e.ticket())

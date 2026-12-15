@@ -26,7 +26,7 @@ class Orders {
     this.catalog = catalog;
   }
 
-  record Checkout(UUID reference, Map<String, Integer> items, String note, boolean decline) {}
+  record Checkout(UUID reference, Map<String, Integer> items, String note, String method) {}
 
   @PostMapping
   @Transactional
@@ -39,6 +39,12 @@ class Orders {
             && c.items.values().stream().allMatch(q -> q != null && q >= 1 && q <= 20),
         400,
         "Invalid cart");
+    check("CARD".equals(c.method) || "PICKUP".equals(c.method), 400, "Choose a payment method");
+    if ("CARD".equals(c.method))
+      check(
+          Boolean.parseBoolean(System.getenv("CARD_ENABLED")),
+          503,
+          "Card checkout is not configured");
     var note = Objects.toString(c.note, "");
     check(note.length() <= 160, 400, "Note too long");
     var items = new TreeMap<>(c.items);
@@ -46,7 +52,7 @@ class Orders {
         items.keySet().stream().allMatch(k -> k.matches("[a-z0-9-]{1,40}")),
         400,
         "Invalid product");
-    var fingerprint = items.toString() + c.decline + note;
+    var fingerprint = items.toString() + c.method + note;
     var owner = uid(j);
     var prior =
         db.queryForList("select * from tickets where owner=? and reference=?", owner, c.reference);
@@ -61,14 +67,16 @@ class Orders {
             .sum();
     var id = UUID.randomUUID();
     if (db.update(
-            "insert into tickets(id,owner,reference,fingerprint,status,total,note)"
-                + " values(?,?,?,?,'PENDING',?,?) on conflict do nothing",
+            "insert into"
+                + " tickets(id,owner,reference,fingerprint,status,total,note,method,payment_state)"
+                + " values(?,?,?,?,'PENDING',?,?,?,'PENDING') on conflict do nothing",
             id,
             owner,
             c.reference,
             fingerprint,
             total,
-            note)
+            note,
+            c.method)
         == 0)
       return replay(
           db.queryForMap("select * from tickets where owner=? and reference=?", owner, c.reference),
@@ -82,7 +90,7 @@ class Orders {
                 products.get(k).name(),
                 q,
                 products.get(k).cents()));
-    events.emit(new Event(UUID.randomUUID(), id, owner, "CREATED", items, total, c.decline));
+    events.emit(new Event(UUID.randomUUID(), id, owner, "CREATED", items, total, c.method));
     return detail(j, id);
   }
 
@@ -116,7 +124,7 @@ class Orders {
     return db
         .queryForList(
             "select * from tickets where (not ? and owner=?) or (? and status in"
-                + " ('PAID','PREPARING','READY')) order by created desc limit 50",
+                + " ('PAID','UNPAID','PREPARING','READY')) order by created desc limit 50",
             queue,
             uid(j),
             queue)
@@ -139,16 +147,44 @@ class Orders {
     check(!rows.isEmpty(), 404, "Order not found");
     var row = rows.getFirst();
     var old = (String) row.get("status");
-    if (target.equals("CANCELLED")) check(old.equals("PAID"), 409, "Already in preparation");
-    else {
-      check(staff(j), 403, "Staff required");
+    boolean pickup = "PICKUP".equals(row.get("method"));
+    boolean unpaid = "UNPAID".equals(row.get("payment_state"));
+    if (target.equals("CANCELLED")) {
       check(
-          target.equals(
-              Map.of("PAID", "PREPARING", "PREPARING", "READY", "READY", "COMPLETED").get(old)),
+          (pickup && old.equals("UNPAID"))
+              || ("LEGACY".equals(row.get("method")) && old.equals("PAID")),
           409,
-          "Invalid transition");
+          "Cannot cancel this ticket");
+    } else {
+      check(staff(j), 403, "Staff required");
+      if (target.equals("PAYMENT_COLLECTED")) {
+        check(pickup && unpaid && old.equals("READY"), 409, "Payment cannot be collected");
+        db.update("update tickets set payment_state='PAID' where id=?", id);
+      } else {
+        check(
+            target.equals(
+                Map.of(
+                        "UNPAID",
+                        "PREPARING",
+                        "PAID",
+                        "PREPARING",
+                        "PREPARING",
+                        "READY",
+                        "READY",
+                        "COMPLETED")
+                    .get(old)),
+            409,
+            "Invalid transition");
+        check(!target.equals("COMPLETED") || !unpaid, 409, "Collect payment first");
+      }
     }
-    db.update("update tickets set status=? where id=?", target, id);
+    if (!target.equals("PAYMENT_COLLECTED"))
+      db.update(
+          "update tickets set status=?, payment_state=case when ?='CANCELLED' then 'CANCELLED' else"
+              + " payment_state end where id=?",
+          target,
+          target,
+          id);
     Map<String, Integer> items = new TreeMap<>();
     for (var i : db.queryForList("select * from items where ticket=?", id))
       items.put((String) i.get("product"), (Integer) i.get("qty"));
@@ -160,7 +196,7 @@ class Orders {
             target,
             items,
             (Integer) row.get("total"),
-            false));
+            (String) row.get("method")));
     return detail(j, id);
   }
 }

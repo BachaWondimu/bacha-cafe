@@ -5,6 +5,8 @@ type Order = {
   id: string;
   status: string;
   total: number;
+  method: string;
+  payment_state: string;
   note: string;
   items: { name: string; qty: number }[];
 };
@@ -12,6 +14,7 @@ type Stock = { id: string; available: number };
 type Message = { ticket: string; status: string };
 const money = (n: number) => "$" + (n / 100).toFixed(2);
 const next: Record<string, string> = {
+  UNPAID: "PREPARING",
   PAID: "PREPARING",
   PREPARING: "READY",
   READY: "COMPLETED",
@@ -25,7 +28,25 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [cart, setCart] = useState<Record<string, number>>({});
   const [note, setNote] = useState("");
-  const [decline, setDecline] = useState(false);
+  const [method, setMethod] = useState("");
+  const [card, setCard] = useState(false);
+  const [links, setLinks] = useState<Record<string, string>>({});
+  useEffect(() => {
+    setMethod("");
+    setLinks({});
+    setCard(false);
+    if (user)
+      api<{ card: boolean }>("payments/options")
+        .then((x) => setCard(x.card))
+        .catch(() => setCard(false));
+  }, [user]);
+  async function prepareCard(id: string) {
+    const { url } = await api<{ url: string }>(
+      "payments/" + id + "/checkout",
+      {},
+    );
+    setLinks((prev) => ({ ...prev, [id]: url }));
+  }
   const [create, setCreate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -82,17 +103,28 @@ export default function App() {
   }
   async function checkout() {
     if (!reference.current) reference.current = crypto.randomUUID();
-    await api("orders", {
+    const order = await api<Order>("orders", {
       reference: reference.current,
       items: Object.fromEntries(lines.map((p) => [p.id, cart[p.id]])),
       note,
-      decline,
+      method,
     });
     setCart({});
     setNote("");
-    setDecline(false);
+    setMethod("");
     reference.current = "";
     document.getElementById("tickets")?.scrollIntoView();
+    if (method === "CARD") {
+      for (let i = 0; i < 20; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const ticket = await api<Order>("orders/" + order.id);
+        if (ticket.status === "PENDING_PAYMENT") {
+          await prepareCard(order.id);
+          break;
+        }
+        if (ticket.status !== "PENDING") break;
+      }
+    }
   }
   return (
     <main>
@@ -182,21 +214,78 @@ export default function App() {
                       <b>
                         #{o.id.slice(0, 8)} · {money(o.total)}
                       </b>
-                      <small>{o.status.replace("_", " ")}</small>
+                      <small>
+                        {o.method === "LEGACY" && o.status === "PAID"
+                          ? "SIMULATED"
+                          : o.status.replaceAll("_", " ")}
+                      </small>
                     </div>
                     <p>
                       {o.items.map((i) => i.qty + " × " + i.name).join(", ")}
                     </p>
                     <p>{o.note}</p>
-                    {staff && next[o.status] && (
+                    {o.method === "PICKUP" && o.payment_state === "UNPAID" && (
+                      <p>Due at pickup · {money(o.total)}</p>
+                    )}
+                    {o.method === "PICKUP" && o.payment_state === "PAID" && (
+                      <p>Payment collected at pickup</p>
+                    )}
+                    {o.status === "PENDING_PAYMENT" && !staff && (
+                      <>
+                        <p>
+                          Use Stripe test mode. Return to this tab after
+                          checkout. If your card is declined, retry in Stripe.
+                        </p>
+                        {links[o.id] ? (
+                          <a
+                            className="pay"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            href={links[o.id]}
+                          >
+                            Enter card details · {money(o.total)} ↗
+                          </a>
+                        ) : (
+                          <button
+                            disabled={busy}
+                            onClick={() => run(() => prepareCard(o.id))}
+                          >
+                            Resume card checkout
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {staff &&
+                    o.status === "READY" &&
+                    o.payment_state === "UNPAID" ? (
                       <button
                         disabled={busy}
-                        onClick={() => status(o.id, next[o.status])}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              "Have you collected " +
+                                money(o.total) +
+                                " at the counter?",
+                            )
+                          )
+                            status(o.id, "PAYMENT_COLLECTED");
+                        }}
                       >
-                        Mark {next[o.status].toLowerCase()}
+                        Confirm payment collected
                       </button>
+                    ) : (
+                      staff &&
+                      next[o.status] && (
+                        <button
+                          disabled={busy}
+                          onClick={() => status(o.id, next[o.status])}
+                        >
+                          Mark {next[o.status].toLowerCase()}
+                        </button>
+                      )
                     )}
-                    {o.status === "PAID" && (
+                    {(o.status === "UNPAID" ||
+                      (o.method === "LEGACY" && o.status === "PAID")) && (
                       <button
                         className="light"
                         disabled={busy}
@@ -322,24 +411,50 @@ export default function App() {
                       }}
                     />
                   </label>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={decline}
-                      disabled={busy}
-                      onChange={(e) => {
-                        reference.current = "";
-                        setDecline(e.target.checked);
-                      }}
-                    />{" "}
-                    Simulate a declined payment
-                  </label>
-                  <p>Demo only. No money is charged.</p>
+                  <fieldset disabled={busy}>
+                    <legend>Payment method</legend>
+                    {["CARD", "PICKUP"].map((value) => (
+                      <label key={value} className="choice">
+                        <input
+                          type="radio"
+                          name="payment"
+                          checked={method === value}
+                          disabled={value === "CARD" && !card}
+                          onChange={() => {
+                            reference.current = "";
+                            setMethod(value);
+                          }}
+                        />
+                        <span>
+                          <b>
+                            {value === "CARD"
+                              ? "Credit or debit card"
+                              : "Pay at pickup"}
+                          </b>
+                          <small>
+                            {value === "CARD"
+                              ? card
+                                ? "Stripe test checkout · eligible wallets available"
+                                : "Stripe test checkout needs setup"
+                              : "Pay when you collect your order"}
+                          </small>
+                        </span>
+                      </label>
+                    ))}
+                  </fieldset>
+                  <p>Demo only. No real charges.</p>
                   <button
                     onClick={() => run(checkout)}
-                    disabled={busy || !lines.length}
+                    disabled={
+                      busy ||
+                      !lines.length ||
+                      !method ||
+                      (method === "CARD" && !card)
+                    }
                   >
-                    Place pickup order
+                    {method === "CARD"
+                      ? "Continue to card checkout"
+                      : "Place pickup order"}
                   </button>
                   <h3>Updates</h3>
                   {messages.slice(0, 5).map((m, i) => (
